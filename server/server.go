@@ -223,6 +223,8 @@ type MCPServer struct {
 	taskHooks                  *TaskHooks
 	tasks                      map[string]*taskEntry
 	expiredTasks               map[string]time.Time // Tracks recently expired task IDs with expiration timestamp
+	taskStore                  TaskStore            // Optional durable backing store for task state and results
+	taskStoreErr               error                // Startup restore error; task creation is refused until fixed
 	maxConcurrentTasks         *int                 // Optional limit on concurrent running tasks
 	activeTasks                int                  // Current count of running (non-terminal) tasks
 	inflightCancels            sync.Map             // Maps request ID -> context.CancelFunc for in-flight requests
@@ -577,6 +579,16 @@ func WithTaskCapabilities(list, cancel, toolCallTasks bool) ServerOption {
 	}
 }
 
+// WithTaskStore makes MCP task state survive a process restart. The server
+// restores completed tasks and marks in-flight work as failed: blindly
+// resuming a tool call could repeat a mutation. Implementations should use a
+// durable volume (or a shared store) and must never persist request headers.
+func WithTaskStore(store TaskStore) ServerOption {
+	return func(s *MCPServer) {
+		s.taskStore = store
+	}
+}
+
 // WithInstructions sets the server instructions for the client returned in the initialize response
 func WithInstructions(instructions string) ServerOption {
 	return func(s *MCPServer) {
@@ -675,6 +687,9 @@ func NewMCPServer(
 
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.taskStore != nil {
+		s.taskStoreErr = s.restoreTasks(context.Background())
 	}
 
 	return s
@@ -2187,6 +2202,7 @@ func (s *MCPServer) executeTaskTool(
 					}
 				}
 				s.tasksMu.Unlock()
+				_ = s.saveTask(ctx, entry)
 			}
 			return
 		}
@@ -2288,6 +2304,7 @@ func (s *MCPServer) executeRegularToolAsTask(
 					}
 				}
 				s.tasksMu.Unlock()
+				_ = s.saveTask(ctx, entry)
 			}
 			return
 		}
@@ -2604,6 +2621,9 @@ func (s *MCPServer) handleComplete(
 // createTask creates a new task entry and returns it.
 // Returns an error if the max concurrent tasks limit is exceeded.
 func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName string, ttl *int64, pollInterval *int64) (*taskEntry, error) {
+	if s.taskStoreErr != nil {
+		return nil, fmt.Errorf("task store unavailable: %w", s.taskStoreErr)
+	}
 	// Build task entry first (no lock needed)
 	opts := []mcp.TaskOption{}
 	if ttl != nil {
@@ -2625,11 +2645,11 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
-	defer s.tasksMu.Unlock()
 
 	// Check concurrent task limit
 	if s.maxConcurrentTasks != nil && *s.maxConcurrentTasks > 0 {
 		if s.activeTasks >= *s.maxConcurrentTasks {
+			s.tasksMu.Unlock()
 			return nil, fmt.Errorf("max concurrent tasks limit reached (%d)", *s.maxConcurrentTasks)
 		}
 	}
@@ -2637,6 +2657,15 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 	// Increment active task counter and insert task atomically
 	s.activeTasks++
 	s.tasks[taskID] = entry
+	s.tasksMu.Unlock()
+
+	if err := s.saveTask(ctx, entry); err != nil {
+		s.tasksMu.Lock()
+		delete(s.tasks, taskID)
+		s.activeTasks--
+		s.tasksMu.Unlock()
+		return nil, fmt.Errorf("persist task: %w", err)
+	}
 
 	// Fire task created hook
 	if s.taskHooks != nil {
@@ -2733,10 +2762,10 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 // completeTask marks a task as completed with the given result.
 func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	s.tasksMu.Lock()
-	defer s.tasksMu.Unlock()
 
 	// Guard against double completion
 	if entry.completed {
+		s.tasksMu.Unlock()
 		return
 	}
 
@@ -2785,6 +2814,11 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 			s.taskHooks.taskCompleted(context.Background(), metrics)
 		}
 	}
+	s.tasksMu.Unlock()
+	// Persist after publishing the terminal state. A task store failure is
+	// observable through logs/metrics in the embedding server; retaining the
+	// in-memory result is safer than silently deleting a completed task.
+	_ = s.saveTask(context.Background(), entry)
 }
 
 // cancelTask cancels a running task.
@@ -2795,10 +2829,10 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string) error {
 	}
 
 	s.tasksMu.Lock()
-	defer s.tasksMu.Unlock()
 
 	// Don't allow cancelling already completed tasks
 	if entry.completed {
+		s.tasksMu.Unlock()
 		return fmt.Errorf("cannot cancel task in terminal status: %s", entry.task.Status)
 	}
 
@@ -2839,6 +2873,10 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string) error {
 		}
 		s.taskHooks.taskCancelled(ctx, metrics)
 	}
+	s.tasksMu.Unlock()
+	if err := s.saveTask(ctx, entry); err != nil {
+		return fmt.Errorf("persist cancelled task: %w", err)
+	}
 
 	return nil
 }
@@ -2852,6 +2890,9 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, ttlMs int64) {
 	delete(s.tasks, taskID)
 	s.expiredTasks[taskID] = time.Now()
 	s.tasksMu.Unlock()
+	if s.taskStore != nil {
+		_ = s.taskStore.Delete(context.Background(), taskID)
+	}
 
 	// Remove tombstone after 5 minutes.
 	time.AfterFunc(5*time.Minute, func() {
