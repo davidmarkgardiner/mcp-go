@@ -20,6 +20,7 @@ type PersistedTask struct {
 	Task        mcp.Task        `json:"task"`
 	SessionID   string          `json:"sessionId,omitempty"`
 	ToolName    string          `json:"toolName"`
+	Scope       json.RawMessage `json:"scope,omitempty"`
 	CreatedAt   time.Time       `json:"createdAt"`
 	Completed   bool            `json:"completed"`
 	ResultKind  string          `json:"resultKind,omitempty"`
@@ -67,6 +68,7 @@ func (s *MCPServer) restoreTasks(ctx context.Context) error {
 			task:      record.Task,
 			sessionID: record.SessionID,
 			toolName:  record.ToolName,
+			scope:     record.Scope,
 			createdAt: record.CreatedAt,
 			done:      make(chan struct{}),
 			completed: record.Completed,
@@ -123,6 +125,7 @@ func (s *MCPServer) persistedTask(entry *taskEntry) PersistedTask {
 		Task:      entry.task,
 		SessionID: entry.sessionID,
 		ToolName:  entry.toolName,
+		Scope:     entry.scope,
 		CreatedAt: entry.createdAt,
 		Completed: entry.completed,
 	}

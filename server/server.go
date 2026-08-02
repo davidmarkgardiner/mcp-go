@@ -4,6 +4,7 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type taskEntry struct {
 	task       mcp.Task
 	sessionID  string
 	toolName   string             // Name of the tool that created this task
+	scope      json.RawMessage    // Sanitised task scope, never headers or credentials
 	createdAt  time.Time          // When the task was created (for metrics)
 	result     any                // The actual result once completed
 	resultErr  error              // Error if task failed
@@ -225,6 +227,9 @@ type MCPServer struct {
 	expiredTasks               map[string]time.Time // Tracks recently expired task IDs with expiration timestamp
 	taskStore                  TaskStore            // Optional durable backing store for task state and results
 	taskStoreErr               error                // Startup restore error; task creation is refused until fixed
+	defaultTaskTTL             *int64               // Optional bounded lifetime for task requests without TTL
+	maxTaskTTL                 *int64               // Optional upper bound for client-supplied task lifetime
+	taskScopeExtractor         TaskScopeExtractor   // Optional caller-owned safe scope projection
 	maxConcurrentTasks         *int                 // Optional limit on concurrent running tasks
 	activeTasks                int                  // Current count of running (non-terminal) tasks
 	inflightCancels            sync.Map             // Maps request ID -> context.CancelFunc for in-flight requests
@@ -586,6 +591,30 @@ func WithTaskCapabilities(list, cancel, toolCallTasks bool) ServerOption {
 func WithTaskStore(store TaskStore) ServerOption {
 	return func(s *MCPServer) {
 		s.taskStore = store
+	}
+}
+
+// TaskScopeExtractor returns a safe, minimal audit scope for a task.  It must
+// never return headers, authorization material, raw prompts or credentials.
+// The server persists the returned JSON with the task lifecycle record.
+type TaskScopeExtractor func(mcp.CallToolRequest) (json.RawMessage, error)
+
+// WithTaskScopeExtractor installs a service-owned scope projection for durable
+// task audit records.  A missing extractor falls back to an arguments digest.
+func WithTaskScopeExtractor(extractor TaskScopeExtractor) ServerOption {
+	return func(s *MCPServer) { s.taskScopeExtractor = extractor }
+}
+
+// WithTaskTTLBounds supplies a positive default and maximum task lifetime in
+// milliseconds.  Calls without a TTL receive the default; zero, negative and
+// over-maximum client TTLs are rejected before a task is created.
+func WithTaskTTLBounds(defaultTTL, maximumTTL int64) ServerOption {
+	return func(s *MCPServer) {
+		if defaultTTL <= 0 || maximumTTL < defaultTTL {
+			return
+		}
+		s.defaultTaskTTL = &defaultTTL
+		s.maxTaskTTL = &maximumTTL
 	}
 }
 
@@ -2094,11 +2123,17 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	// Generate task ID (UUID v4)
 	taskID := uuid.New().String()
 
-	// Extract TTL from task params
-	var ttl *int64
-	if request.Params.Task != nil {
-		ttl = request.Params.Task.TTL
+	// Every task is finite when a TTL policy is configured.  This is checked
+	// before allocating a task handle so a caller cannot create immortal work.
+	ttl, err := s.taskTTL(request.Params.Task)
+	if err != nil {
+		return nil, &requestError{id: id, code: mcp.INVALID_PARAMS, err: err}
 	}
+	scope, err := s.taskScope(request)
+	if err != nil {
+		return nil, &requestError{id: id, code: mcp.INVALID_PARAMS, err: err}
+	}
+	ctx = context.WithValue(ctx, taskScopeContextKey{}, scope)
 
 	// Create task entry (pollInterval is nil - server doesn't set a default)
 	entry, err := s.createTask(ctx, taskID, request.Params.Name, ttl, nil)
@@ -2618,6 +2653,41 @@ func (s *MCPServer) handleComplete(
 // Task Management Methods
 //
 
+type taskScopeContextKey struct{}
+
+func (s *MCPServer) taskTTL(params *mcp.TaskParams) (*int64, error) {
+	var ttl *int64
+	if params != nil {
+		ttl = params.TTL
+	}
+	if ttl == nil && s.defaultTaskTTL != nil {
+		value := *s.defaultTaskTTL
+		ttl = &value
+	}
+	if ttl == nil {
+		return nil, nil
+	}
+	if *ttl <= 0 {
+		return nil, fmt.Errorf("task TTL must be positive")
+	}
+	if s.maxTaskTTL != nil && *ttl > *s.maxTaskTTL {
+		return nil, fmt.Errorf("task TTL exceeds the server maximum")
+	}
+	return ttl, nil
+}
+
+func (s *MCPServer) taskScope(request mcp.CallToolRequest) (json.RawMessage, error) {
+	if s.taskScopeExtractor != nil {
+		return s.taskScopeExtractor(request)
+	}
+	payload, err := json.Marshal(request.Params.Arguments)
+	if err != nil {
+		return nil, fmt.Errorf("task arguments cannot be safely scoped: %w", err)
+	}
+	digest := sha256.Sum256(payload)
+	return json.RawMessage(fmt.Sprintf(`{"arguments_sha256":"%x"}`, digest)), nil
+}
+
 // createTask creates a new task entry and returns it.
 // Returns an error if the max concurrent tasks limit is exceeded.
 func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName string, ttl *int64, pollInterval *int64) (*taskEntry, error) {
@@ -2639,6 +2709,7 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		task:      task,
 		sessionID: getSessionID(ctx),
 		toolName:  toolName,
+		scope:     taskScopeFromContext(ctx),
 		createdAt: createdAt,
 		done:      make(chan struct{}),
 	}
@@ -2685,6 +2756,11 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 	}
 
 	return entry, nil
+}
+
+func taskScopeFromContext(ctx context.Context) json.RawMessage {
+	scope, _ := ctx.Value(taskScopeContextKey{}).(json.RawMessage)
+	return scope
 }
 
 // getTask retrieves a task by ID, checking session isolation if applicable.
